@@ -53,11 +53,6 @@ class MainActivity : ComponentActivity() {
         var isPlayingNote by remember { mutableStateOf(false) }
         var selectedPersona by remember { mutableStateOf("Neutral") }
         var pendingAction by remember { mutableStateOf("call") }
-        
-        DisposableEffect(Unit) {
-    NoteAudioService.onPlaybackFinished = { isPlayingNote = false }
-    onDispose { NoteAudioService.onPlaybackFinished = null }
-}
 
         val permissionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestMultiplePermissions()

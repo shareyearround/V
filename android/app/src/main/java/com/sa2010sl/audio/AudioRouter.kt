@@ -2,303 +2,298 @@ package com.sa2010sl.audio
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
+import android.media.*
 import android.os.Build
-import android.os.Process
 import android.util.Log
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import kotlinx.coroutines.*
+import kotlin.math.*
+import android.media.audiofx.NoiseSuppressor
 
 /**
- * Mikrofon -> VoiceProcessor -> headset/speaker (monitor lokal).
- * Output TIDAK dikirim sebagai mikrofon ke aplikasi panggilan lain.
+ * Routes audio from microphone, processes it through VoiceProcessor,
+ * and outputs to headset or speaker with low latency and clean dry vocal focus.
  */
 class AudioRouter(private val context: Context) {
 
     private val sampleRate = 44100
-    private val chunkSize = 512
+    private val channelConfigIn = AudioFormat.CHANNEL_IN_MONO
+    private val channelConfigOut = AudioFormat.CHANNEL_OUT_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-
-    private val audioManager =
-        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
-    private var gainControl: AutomaticGainControl? = null
-    private var worker: Thread? = null
-    private val voiceProcessor = VoiceProcessor(sampleRate)
-    private val howlGuard = HowlGuard()
+    private val voiceProcessor = VoiceProcessor()
 
     @Volatile
     private var isRunning = false
 
-    private var previousMusicVolume = -1
-
-    /** Dipanggil saat headset dicolok atau dicabut (dari thread audio). */
     @Volatile
-    var onOutputChanged: (() -> Unit)? = null
+    private var isTestMode = false
 
-    /** Mengembalikan false jika mikrofon atau output gagal dibuka. */
-    @Synchronized
-    fun start(persona: String = "neutral"): Boolean {
-        voiceProcessor.setPersona(persona)
-        if (isRunning) return true
-        if (audioRecord != null) stop() // bersihkan sisa sesi yang gagal
+    private var routerScope: CoroutineScope? = null
+    private var previousMusicVolume: Int = -1
 
-        return try {
-            // VOICE_RECOGNITION: pemrosesan bawaan HP paling sedikit
-            val record = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
-                ?: error("AudioRecord gagal dibuat")
-            audioRecord = record
-            disableDeviceEffects(record.audioSessionId)
+    private val minRecordBufferSize =
+        AudioRecord.getMinBufferSize(sampleRate, channelConfigIn, audioFormat)
+    private val minTrackBufferSize =
+        AudioTrack.getMinBufferSize(sampleRate, channelConfigOut, audioFormat)
+    private val recordBufferSize = max(minRecordBufferSize, 2048)
+    private val trackBufferSize = max(minTrackBufferSize, 2048)
 
-            val track = createAudioTrack()
-            audioTrack = track
+    // Very light room ambience (low feedback so reverb never drowns out speech)
+    private val delayLines = Array(4) { FloatArray(2000) }
+    private val delayIndices = IntArray(4)
+    private val delayLens = intArrayOf(1103, 1373, 1597, 1993)
+    private val feedback = 0.15f
 
-            voiceProcessor.reset()
-            howlGuard.reset()
-            applySafeOutputVolume(isHeadsetConnected())
+    @SuppressLint("MissingPermission")
+    fun start(persona: String = "neutral") {
+        if (isRunning) {
+            setPersona(persona)
+            return
+        }
 
-            record.startRecording()
-            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                "Mikrofon sedang dipakai aplikasi lain"
+        try {
+            voiceProcessor.setPersona(persona)
+            resetReverbState()
+
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+    ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
+
+            if (audioRecord == null || audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e("AudioRouter", "AudioRecord initialization failed")
+                stop()
+                return
             }
-            track.play()
+
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val audioFormatObj = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(audioFormat)
+                .setChannelMask(channelConfigOut)
+                .build()
+
+            audioTrack = AudioTrack(
+                audioAttributes,
+                audioFormatObj,
+                trackBufferSize,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE
+            )
+
+            if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
+                Log.e("AudioRouter", "AudioTrack initialization failed")
+                stop()
+                return
+            }
+
+            applySafeOutputVolume()
+
+            audioRecord?.startRecording()
+            audioTrack?.play()
 
             isRunning = true
-            worker = Thread({ processAudioLoop(record, track) }, "VoiceRouter").also { it.start() }
-            Log.d(TAG, "Started: persona=$persona")
-            true
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            routerScope = scope
+            scope.launch {
+                processAudioLoop()
+            }
+
+            Log.d("AudioRouter", "Started with persona: $persona (headset=${isHeadsetConnected()})")
+
         } catch (e: Exception) {
-            Log.e(TAG, "Gagal memulai: ${e.message}", e)
+            Log.e("AudioRouter", "Error starting AudioRouter: ${e.message}")
+            e.printStackTrace()
             stop()
-            false
         }
     }
 
-    @Synchronized
     fun stop() {
         isRunning = false
+        isTestMode = false
 
-        // Urutan penting: hentikan I/O, tunggu thread selesai, baru release
-        runCatching { audioRecord?.stop() }
-        runCatching { audioTrack?.pause(); audioTrack?.flush() }
-        runCatching { worker?.join(500) }
-        worker = null
+        routerScope?.cancel()
+        routerScope = null
 
-        runCatching { noiseSuppressor?.release() }
-        runCatching { gainControl?.release() }
-        noiseSuppressor = null
-        gainControl = null
-
-        runCatching { audioRecord?.release() }
-        runCatching { audioTrack?.release() }
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
         audioRecord = null
+
+        try {
+            audioTrack?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            audioTrack?.release()
+        } catch (_: Exception) {
+        }
         audioTrack = null
 
         restoreOutputVolume()
+        Log.d("AudioRouter", "Stopped")
     }
 
     fun setPersona(persona: String) {
         voiceProcessor.setPersona(persona)
     }
 
-    /** Dipertahankan untuk service. Audio monitor sudah selalu tanpa efek tambahan. */
     fun setTestMode(enabled: Boolean) {
-        Log.d(TAG, "Test mode: $enabled")
+        isTestMode = enabled
+        resetReverbState()
+        if (isRunning) {
+            applySafeOutputVolume()
+        }
     }
 
     fun isHeadsetConnected(): Boolean {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            for (device in devices) {
+                when (device.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> return true
+                }
             }
+            return false
+        } else {
+            @Suppress("DEPRECATION")
+            return audioManager.isWiredHeadsetOn || audioManager.isBluetoothA2dpOn
         }
-        @Suppress("DEPRECATION")
-        return audioManager.isWiredHeadsetOn || audioManager.isBluetoothA2dpOn
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createAudioRecord(source: Int): AudioRecord? = try {
-        val minSize = AudioRecord.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_IN_MONO, audioFormat
-        )
-        // Buffer rekam besar tidak menambah jeda, hanya mencegah sampel hilang
+@SuppressLint("MissingPermission")
+private fun createAudioRecord(source: Int): AudioRecord? {
+    return try {
         val record = AudioRecord(
-            source, sampleRate, AudioFormat.CHANNEL_IN_MONO, audioFormat,
-            max(minSize * 2, 8192)
+            source,
+            sampleRate,
+            channelConfigIn,
+            audioFormat,
+            recordBufferSize
         )
         if (record.state == AudioRecord.STATE_INITIALIZED) {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(record.audioSessionId)?.enabled = true
+            }
             record
         } else {
             record.release()
             null
         }
-    } catch (e: Exception) {
-        Log.w(TAG, "Sumber mic $source gagal: ${e.message}")
+    } catch (_: Exception) {
         null
     }
+}
 
-    /** Peredam noise dan AGC bawaan bisa memakan suku kata pelan, jadi dimatikan. */
-    private fun disableDeviceEffects(sessionId: Int) {
-        runCatching {
-            if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(sessionId)?.also { it.enabled = false }
-            }
-        }
-        runCatching {
-            if (AutomaticGainControl.isAvailable()) {
-                gainControl = AutomaticGainControl.create(sessionId)?.also { it.enabled = false }
-            }
-        }
-    }
-
-    private fun createAudioTrack(): AudioTrack {
-        val minSize = AudioTrack.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_OUT_MONO, audioFormat
-        )
-        val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        val format = AudioFormat.Builder()
-            .setSampleRate(sampleRate)
-            .setEncoding(audioFormat)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-            .build()
-        val track = AudioTrack(
-            attributes, format, max(minSize, 4096),
-            AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE
-        )
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
-            track.release()
-            error("AudioTrack gagal dibuat")
-        }
-        return track
-    }
-
-    private fun processAudioLoop(record: AudioRecord, track: AudioTrack) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val buffer = ShortArray(chunkSize)
-        var headset = isHeadsetConnected()
-        var chunks = 0
-
-        while (isRunning) {
-            try {
-                val read = record.read(buffer, 0, chunkSize)
-                if (read < 0) {
-                    Log.e(TAG, "Mikrofon error: $read")
-                    break
-                }
-                if (read == 0) continue
-
-                val input = if (read == chunkSize) buffer else buffer.copyOf(read)
-                val processed = voiceProcessor.processAudio(input)
-
-                // Cek headset sekitar 2x per detik, bukan setiap potongan
-                if (++chunks >= 40) {
-                    chunks = 0
-                    val now = isHeadsetConnected()
-                    if (now != headset) {
-                        headset = now
-                        howlGuard.reset()
-                        applySafeOutputVolume(now)
-                        onOutputChanged?.invoke()
-                    }
-                }
-
-                // Pengaman dengung hanya untuk speaker
-                if (!headset) howlGuard.apply(processed)
-
-                if (isRunning) track.write(processed, 0, processed.size)
-            } catch (e: Exception) {
-                Log.e(TAG, "Loop error: ${e.message}")
-                break
-            }
-        }
-        isRunning = false
-    }
-
-    private fun applySafeOutputVolume(headset: Boolean) {
+    private fun applySafeOutputVolume() {
         try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (previousMusicVolume < 0) {
                 previousMusicVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             }
-            val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val ratio = if (headset) 0.65f else 0.50f
-            audioManager.setStreamVolume(
-                AudioManager.STREAM_MUSIC, max(1, (maxVolume * ratio).toInt()), 0
-            )
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val targetRatio = if (isHeadsetConnected() || isTestMode) 0.65f else 0.80f
+            val targetVol = max(1, (maxVol * targetRatio).toInt())
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
         } catch (e: Exception) {
-            Log.w(TAG, "Volume tidak bisa diatur: ${e.message}")
+            Log.w("AudioRouter", "Could not adjust volume: ${e.message}")
         }
     }
 
     private fun restoreOutputVolume() {
-        if (previousMusicVolume < 0) return
-        runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previousMusicVolume, 0)
+        if (previousMusicVolume >= 0) {
+            try {
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previousMusicVolume, 0)
+            } catch (_: Exception) {
+            }
+            previousMusicVolume = -1
         }
-        previousMusicVolume = -1
     }
 
-    private companion object {
-        const val TAG = "AudioRouter"
-    }
-}
-
-/**
- * Dengung (feedback) ditandai volume keras yang RATA terus-menerus, sedangkan
- * bicara naik-turun. Jika keras dan rata sekitar 0,8 detik, output dikecilkan.
- */
-internal class HowlGuard {
-    private var anchor = 0f
-    private var steadySamples = 0
-    private var gain = 1f
-
-    fun reset() {
-        anchor = 0f
-        steadySamples = 0
-        gain = 1f
+    private fun resetReverbState() {
+        for (j in 0 until 4) {
+            delayLines[j].fill(0f)
+            delayIndices[j] = 0
+        }
     }
 
-    fun apply(samples: ShortArray) {
-        if (samples.isEmpty()) return
-        var sum = 0f
-        for (s in samples) {
-            val v = s / 32768f
-            sum += v * v
-        }
-        val rms = sqrt(sum / samples.size)
+    private suspend fun processAudioLoop() {
+        val chunkSize = 1024
+        val buffer = ShortArray(chunkSize)
 
-        if (rms > 0.12f && rms > anchor * 0.7f && rms < anchor * 1.4f) {
-            steadySamples += samples.size
-        } else {
-            steadySamples = 0
-            anchor = rms
-        }
+        while (currentCoroutineContext().isActive && isRunning) {
+            val recorder = audioRecord ?: break
+            val track = audioTrack ?: break
 
-        val target = if (steadySamples > 35000) 0.3f else min(1f, gain + samples.size / 44100f)
-        val step = (target - gain) / samples.size
-        for (i in samples.indices) {
-            gain += step
-            samples[i] = (samples[i] * gain).toInt().toShort()
+            try {
+                val read = recorder.read(buffer, 0, chunkSize)
+                if (read > 0) {
+                    val inputChunk = if (read == chunkSize) buffer else buffer.copyOf(read)
+                    val processed = voiceProcessor.processAudio(inputChunk)
+
+                    var hasSignal = false
+                    for (s in processed) {
+                        if (s != 0.toShort()) {
+                            hasSignal = true
+                            break
+                        }
+                    }
+
+                    if (!hasSignal) {
+                        track.write(processed, 0, processed.size)
+                    } else {
+                        val outBuffer = ShortArray(processed.size)
+                        val pureDry = isTestMode || isHeadsetConnected()
+                        val revMix = if (pureDry) 0.0f else 0.04f
+                        val gain = if (pureDry) 1.25f else 1.35f
+
+                        for (i in processed.indices) {
+                            val samp = processed[i] / 32768f
+
+                            val mixed = if (revMix > 0f) {
+                                var wet = 0.0f
+                                for (j in 0 until 4) {
+                                    val idx = delayIndices[j]
+                                    val dOut = delayLines[j][idx]
+                                    wet += dOut
+                                    delayLines[j][idx] = samp + dOut * feedback
+                                    delayIndices[j] = (idx + 1) % delayLens[j]
+                                }
+                                wet *= 0.25f
+                                samp * (1f - revMix) + wet * revMix
+                            } else {
+                                samp
+                            }
+
+                            val amplified = mixed * gain
+                            outBuffer[i] =
+                                (amplified.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                        }
+
+                        track.write(outBuffer, 0, outBuffer.size)
+                    }
+                }
+                yield()
+            } catch (e: Exception) {
+                Log.e("AudioRouter", "Loop error: ${e.message}")
+                if (!isRunning) break
+            }
         }
-        gain = target
     }
 }
