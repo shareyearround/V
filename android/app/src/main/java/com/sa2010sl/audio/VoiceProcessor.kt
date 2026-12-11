@@ -1,303 +1,513 @@
 package com.sa2010sl.audio
 
 import kotlin.math.*
+import kotlin.random.Random
 
 /**
- * Real-time voice processor using adaptive-window SOLA (Synchronized Overlap-Add)
- * with continuous sample carryover to prevent audio crackling and metallic ringing.
+ * Pengubah suara real-time (mono, PCM 16-bit) berbasis TD-PSOLA.
+ *
+ * - Pitch (nada) dan formant (ukuran "tenggorokan") diatur TERPISAH,
+ *   sehingga suara naik tanpa jadi suara tupai.
+ * - Otomatis mempelajari nada asli pembicara, lalu menyesuaikan besar
+ *   perubahannya (pembicara laki-laki maupun perempuan).
+ * - Panjang output selalu sama dengan panjang input.
+ * - Latensi algoritma sekitar 50 ms.
  */
-class VoiceProcessor {
+class VoiceProcessor(private val sampleRate: Int = 44100) {
 
-    // DSP Parameters
-    private var pitchRatio: Float = 1.0f
+    private class Persona(
+        val targetF0: Float,      // nada rata-rata yang dituju (Hz)
+        val formant: Float,       // 1.0 = pria dewasa; makin besar = makin muda/kecil
+        val intonation: Float,    // >1 = naik-turun nada lebih ekspresif
+        val breath: Float,        // desah halus agar lembut
+        val eq: () -> List<BiQuadFilter>
+    )
 
-    // Subtle LFO for natural vocal variation
-    private val lfoFreq: Float = 4.5f
-    private var lfoDepth: Float = 0.001f
-    private var lfoPhase: Float = 0.0f
+    // ---------------- Ukuran waktu (mengikuti sample rate) ----------------
+    private val minPeriod = sampleRate / 500
+    private val maxPeriod = sampleRate / 75
+    private val unvoicedHop = sampleRate / 250                 // 4 ms
+    private val lookAhead = sampleRate * 900 / 44100
+    private val maxHalf = sampleRate * 720 / 44100
+    private val latency = maxHalf + maxPeriod + lookAhead
+    private val gateLookAhead = sampleRate / 200               // 5 ms
 
-    private val sampleRate = 44100
+    // ---------------- Ring buffer ----------------
+    private val ringSize = 1 shl 15
+    private val mask = ringSize - 1
+    private val inBuf = FloatArray(ringSize)                   // suara asli (sudah high-pass)
+    private val lowBuf = FloatArray(ringSize)                  // low-pass, untuk deteksi nada
+    private val gateBuf = FloatArray(ringSize)
+    private val accBuf = FloatArray(ringSize)
+    private val weightBuf = FloatArray(ringSize)
+    private var written = 0L
 
-    // Filter Chain
-    private val filters = ArrayList<BiQuadFilter>()
+    // ---------------- Titik analisis (pitch mark) ----------------
+    private val markSize = 1024
+    private val markPos = LongArray(markSize)
+    private val markPeriod = IntArray(markSize)
+    private val markVoiced = BooleanArray(markSize)
+    private val markPitch = FloatArray(markSize)
+    private val markFormant = FloatArray(markSize)
+    private var markCount = 0L
+    private var markRead = 0L
+    private var synthPos = 0.0
 
-    // Adaptive SOLA State (1024 for deep male voices, 512 for upward female pitch shifts)
-    private var windowSize = 1024
-    private var overlap = 256
-    private var outputTail = FloatArray(windowSize + overlap * 2)
+    // ---------------- Deteksi nada (YIN) ----------------
+    private val decim = 4
+    private val yinWindow = 256
+    private val yinMaxLag = maxPeriod / decim
+    private val yinMinLag = max(2, minPeriod / decim)
+    private val yinFrame = FloatArray(yinWindow + yinMaxLag + 1)
+    private val yinDiff = FloatArray(yinMaxLag + 1)
+    private val recentPeriods = IntArray(3)
+    private var recentCount = 0
 
-    // Carryover buffer so chunk boundaries never leave empty audio gaps
-    private var pendingInput = FloatArray(0)
+    // ---------------- Kalibrasi pembicara ----------------
+    private val priorF0 = 150f
+    private var logSpeakerF0 = ln(priorF0)
+    private var voicedCount = 20
 
-    // Noise Gate State (calibrated so soft speech is not cut off)
-    private var energy = 0.0f
-    private val energyAlpha = 0.92f
-    private var isGateOpen = false
-    private val gateThresholdHigh = 0.012f
-    private val gateThresholdLow = 0.006f
-    private var gateHoldFrames = 0
-    private val maxHoldFrames = 20
+    /** Perkiraan nada asli pembicara (Hz), bisa ditampilkan di UI. */
+    @Volatile
+    var speakerPitchHz: Float = priorF0
+        private set
 
-    // Soft Limiter State
-    private var envelope = 0.0f
+    // ---------------- Noise gate adaptif ----------------
+    private var level = 0f
+    private var noiseFloor = 0.003f
+    private var gateOpen = false
+    private var gateHold = 0
+    private var gateGain = 0f
+    private val levelAttack = coef(0.002f)
+    private val levelRelease = coef(0.050f)
+    private val gateAttack = coef(0.003f)
+    private val gateRelease = coef(0.120f)
+
+    // ---------------- Penyamaan volume & desah ----------------
+    private var inPower = 0f
+    private var outPower = 0f
+    private var loudness = 1f
+    private val powerCoef = coef(0.200f)
+    private var breathEnv = 0f
+    private val jitterRandom = Random(7)
+    private val breathRandom = Random(11)
+
+    // ---------------- Filter ----------------
+    private val inputHighPass = BiQuadFilter.highPass(70f, 0.707f, sampleRate)
+    private val pitchLowPass = BiQuadFilter.lowPass(900f, 0.707f, sampleRate)
+    private val breathHighPass = BiQuadFilter.highPass(3500f, 0.707f, sampleRate)
+    private var filters: List<BiQuadFilter> = emptyList()
+
+    // setPersona() boleh dipanggil dari UI thread; diterapkan di audio thread.
+    @Volatile
+    private var requestedPersona = "neutral"
+    private var activeName = ""
+    private var persona: Persona? = null
 
     fun setPersona(persona: String) {
-        filters.clear()
-        lfoDepth = 0.001f
-
-        when (persona.lowercase()) {
-            // --- MALE VARIATIONS (Preserved) ---
-            "mv1", "male" -> { // Natural Baritone
-                pitchRatio = 0.90f
-                filters.add(BiQuadFilter.lowShelf(180f, -2.0f, sampleRate))
-                filters.add(BiQuadFilter.peaking(2600f, 2.0f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.highShelf(7000f, -4.0f, sampleRate))
-            }
-            "mv2" -> { // Deep & Resonant
-                pitchRatio = 0.84f
-                filters.add(BiQuadFilter.lowShelf(140f, -1.0f, sampleRate))
-                filters.add(BiQuadFilter.peaking(220f, 2.0f, 0.8f, sampleRate))
-                filters.add(BiQuadFilter.peaking(2200f, 1.2f, 0.8f, sampleRate))
-            }
-            "mv3" -> { // Warm / Friendly
-                pitchRatio = 0.94f
-                filters.add(BiQuadFilter.peaking(3000f, 1.5f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.lowShelf(120f, -1.5f, sampleRate))
-                filters.add(BiQuadFilter.peaking(500f, -1.5f, 1.0f, sampleRate))
-            }
-            "mv4" -> { // Crisp / Professional
-                pitchRatio = 0.88f
-                filters.add(BiQuadFilter.highPass(80f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(3400f, 2.5f, 1.4f, sampleRate))
-                filters.add(BiQuadFilter.highShelf(6000f, -3.0f, sampleRate))
-            }
-
-            // --- FEMALE VARIATIONS (Tuned to remove ringing & add warmth) ---
-            "fv1", "female" -> { // Natural Mature Female
-                pitchRatio = 1.12f
-                filters.add(BiQuadFilter.highPass(130f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(650f, 2.2f, 1.1f, sampleRate))
-                filters.add(BiQuadFilter.peaking(2400f, 1.5f, 1.2f, sampleRate))
-                filters.add(BiQuadFilter.peaking(4200f, -3.5f, 1.2f, sampleRate))
-            }
-            "fv2" -> { // Soft / Sweet
-                pitchRatio = 1.10f
-                filters.add(BiQuadFilter.highPass(140f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(550f, 1.8f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.peaking(3800f, -3.0f, 1.2f, sampleRate))
-                filters.add(BiQuadFilter.highShelf(5000f, 1.0f, sampleRate))
-            }
-            "fv3" -> { // Bright / Energetic
-                pitchRatio = 1.17f
-                filters.add(BiQuadFilter.highPass(160f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(750f, 2.5f, 1.1f, sampleRate))
-                filters.add(BiQuadFilter.peaking(1400f, -2.0f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.peaking(4500f, -3.5f, 1.2f, sampleRate))
-            }
-            "fv4" -> { // Smooth Radio Female
-                pitchRatio = 1.14f
-                filters.add(BiQuadFilter.highPass(120f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(320f, 1.5f, 0.9f, sampleRate))
-                filters.add(BiQuadFilter.peaking(2100f, 2.0f, 1.3f, sampleRate))
-                filters.add(BiQuadFilter.peaking(4000f, -3.5f, 1.2f, sampleRate))
-            }
-
-            else -> { // Neutral
-                pitchRatio = 1.0f
-                lfoDepth = 0.0f
-            }
-        }
-
-        // Adapt SOLA window size so upward pitch shifts never starve for samples
-        if (pitchRatio > 1.0f) {
-            windowSize = 512
-            overlap = 128
-        } else {
-            windowSize = 1024
-            overlap = 256
-        }
-        outputTail = FloatArray(windowSize + overlap * 2)
-        pendingInput = FloatArray(0)
-
-        // Clean high-frequency hiss & feedback reduction
-        filters.add(BiQuadFilter.lowPass(5800f, 0.7f, sampleRate))
+        requestedPersona = persona.lowercase()
     }
 
+    /** Panggil jika orang yang berbicara berganti. */
+    @Synchronized
+    fun resetCalibration() {
+        logSpeakerF0 = ln(priorF0)
+        voicedCount = 20
+        speakerPitchHz = priorF0
+    }
+
+    @Synchronized
     fun processAudio(inputShorts: ShortArray): ShortArray {
         if (inputShorts.isEmpty()) return inputShorts
+        applyPersonaIfChanged()
 
-        val input = FloatArray(inputShorts.size) { inputShorts[it] / 32768f }
+        val p = persona ?: return inputShorts.copyOf()
 
-        // 1. Noise Gate with Hysteresis and Hold Timer
-        var blockMax = 0f
-        for (f in input) {
-            val absF = abs(f)
-            if (absF > blockMax) blockMax = absF
-        }
-        energy = energyAlpha * energy + (1f - energyAlpha) * blockMax
-
-        if (energy > gateThresholdHigh) {
-            isGateOpen = true
-            gateHoldFrames = maxHoldFrames
-        } else if (energy < gateThresholdLow) {
-            if (gateHoldFrames > 0) {
-                gateHoldFrames--
-            } else {
-                isGateOpen = false
-            }
-        }
-
-        if (!isGateOpen) {
-            pendingInput = FloatArray(0)
-            return ShortArray(inputShorts.size)
-        }
-
-        // 2. Modulate Pitch subtly with LFO
-        var currentRatio = pitchRatio
-        if (lfoDepth > 0f) {
-            val lfoVal = sin(lfoPhase) * lfoDepth
-            currentRatio *= (1.0f + lfoVal)
-            lfoPhase += (2f * PI.toFloat() * lfoFreq) / sampleRate * input.size
-            if (lfoPhase > 2f * PI.toFloat()) lfoPhase -= 2f * PI.toFloat()
-        }
-
-        // 3. Pitch Shift using continuous carryover + SOLA
-        val processedFloat = if (abs(currentRatio - 1.0f) > 0.01f) {
-            processSOLAWithCarryover(input, currentRatio)
-        } else {
-            pendingInput = FloatArray(0)
-            input
-        }
-
-        // 4. Apply EQ Filters
-        var filtered = processedFloat
-        for (filter in filters) {
-            filtered = filter.process(filtered)
-        }
-
-        // 5. Soft Knee Limiter & Convert back to 16-bit PCM
-        val output = ShortArray(filtered.size)
-        for (i in filtered.indices) {
-            var samp = filtered[i]
-            val absVal = abs(samp)
-
-            envelope = if (absVal > envelope) {
-                0.1f * absVal + 0.9f * envelope
-            } else {
-                0.001f * absVal + 0.999f * envelope
-            }
-
-            if (envelope > 0.85f) {
-                samp *= (0.85f / envelope)
-            }
-
-            output[i] = (samp.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
-        }
-
-        return output
-    }
-
-    private fun processSOLAWithCarryover(newInput: FloatArray, ratio: Float): FloatArray {
-        val combined = FloatArray(pendingInput.size + newInput.size)
-        pendingInput.copyInto(combined, 0)
-        newInput.copyInto(combined, pendingInput.size)
-
-        val resampleFactor = 1.0f / ratio
-        val resampled = resampleLinear(combined, resampleFactor)
-
-        val targetSize = newInput.size
-        val output = FloatArray(targetSize)
-
-        val synHop = windowSize / 4
-        val anaHop = max(1, (synHop / ratio).toInt())
-
-        if (outputTail.size < windowSize) {
-            outputTail = FloatArray(windowSize + overlap * 2)
-        }
-
-        val tempOut = FloatArray(targetSize + windowSize + overlap * 2)
-        for (i in outputTail.indices) {
-            if (i < tempOut.size) tempOut[i] = outputTail[i]
-        }
-
-        var currentOutEnd = outputTail.size
-        var inPtr = 0
-        var outPtr = 0
-
-        while (inPtr + windowSize <= resampled.size && outPtr < targetSize) {
-            val searchStart = max(0, outPtr - overlap)
-            val searchEnd = min(currentOutEnd, outPtr + overlap)
-
-            var bestOffset = 0
-            var maxCorr = -Float.MAX_VALUE
-
-            if (searchEnd > searchStart) {
-                for (checkPos in searchStart until searchEnd) {
-                    var corr = 0.0f
-                    val compareLen = min(windowSize, currentOutEnd - checkPos)
-                    for (k in 0 until compareLen step 4) {
-                        corr += resampled[inPtr + k] * tempOut[checkPos + k]
-                    }
-                    if (corr > maxCorr) {
-                        maxCorr = corr
-                        bestOffset = checkPos - outPtr
-                    }
-                }
-            }
-
-            val actualPos = max(0, outPtr + bestOffset)
-
-            for (i in 0 until windowSize) {
-                val win = 0.5f * (1f - cos(2f * PI.toFloat() * i / (windowSize - 1)))
-                if (actualPos + i < tempOut.size) {
-                    tempOut[actualPos + i] += resampled[inPtr + i] * win
-                }
-            }
-
-            inPtr += anaHop
-            outPtr += synHop
-            currentOutEnd = max(currentOutEnd, actualPos + windowSize)
-        }
-
-        // Save unconsumed original samples for the next audio block
-        val consumedOriginal = (inPtr * ratio).toInt().coerceIn(0, combined.size)
-        val leftoverCount = combined.size - consumedOriginal
-        pendingInput = if (leftoverCount > 0 && leftoverCount < windowSize * 4) {
-            combined.copyOfRange(consumedOriginal, combined.size)
-        } else {
-            FloatArray(0)
-        }
-
-        // Save tail for smooth overlap into next output block
-        val remaining = max(0, currentOutEnd - targetSize)
-        for (i in 0 until outputTail.size) {
-            outputTail[i] = if (i < remaining && targetSize + i < tempOut.size) {
-                tempOut[targetSize + i]
-            } else {
-                0f
-            }
-        }
-
-        // Makeup gain (0.78f) so processed voice is loud and clear instead of quiet
-        for (i in 0 until targetSize) {
-            output[i] = tempOut[i] * 0.78f
-        }
-
-        return output
-    }
-
-    private fun resampleLinear(input: FloatArray, factor: Float): FloatArray {
-        val newSize = max(1, (input.size * factor).toInt())
-        val output = FloatArray(newSize)
-        for (i in 0 until newSize) {
-            val pos = i / factor
-            val i0 = pos.toInt().coerceIn(0, input.size - 1)
-            val i1 = min(i0 + 1, input.size - 1)
-            val frac = pos - i0
-            output[i] = input[i0] * (1f - frac) + input[i1] * frac
+        val output = ShortArray(inputShorts.size)
+        var offset = 0
+        while (offset < inputShorts.size) {
+            val n = min(512, inputShorts.size - offset)
+            pushInput(inputShorts, offset, n)
+            analyze(p)
+            val outStart = written - n - latency
+            synthesize(outStart + n + maxHalf)
+            render(p, output, offset, n, outStart)
+            offset += n
         }
         return output
     }
+
+    private fun applyPersonaIfChanged() {
+        val name = requestedPersona
+        if (name == activeName) return
+        activeName = name
+        val wasBypassed = persona == null
+        persona = createPersona(name)
+        persona?.let {
+            filters = it.eq() + BiQuadFilter.lowPass(9500f, 0.707f, sampleRate)
+        }
+        if (wasBypassed) resetStream()
+    }
+
+    private fun createPersona(name: String): Persona? = when (name) {
+        // ---------------- LAKI-LAKI ----------------
+        "mv1", "male" -> Persona(115f, 1.00f, 1.00f, 0f) {      // Bariton natural
+            listOf(
+                BiQuadFilter.lowShelf(180f, 1.5f, sampleRate),
+                BiQuadFilter.peaking(2600f, 1.5f, 1.0f, sampleRate),
+                BiQuadFilter.highShelf(7000f, -2.0f, sampleRate)
+            )
+        }
+        "mv2" -> Persona(95f, 0.92f, 0.92f, 0f) {               // Dalam & berwibawa
+            listOf(
+                BiQuadFilter.lowShelf(160f, 2.5f, sampleRate),
+                BiQuadFilter.peaking(420f, -1.5f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(2200f, 1.0f, 0.8f, sampleRate)
+            )
+        }
+        "mv3" -> Persona(128f, 1.02f, 1.08f, 0.015f) {          // Hangat & ramah
+            listOf(
+                BiQuadFilter.peaking(250f, 1.5f, 0.9f, sampleRate),
+                BiQuadFilter.peaking(3000f, 1.0f, 1.0f, sampleRate),
+                BiQuadFilter.highShelf(7000f, -2.0f, sampleRate)
+            )
+        }
+        "mv4" -> Persona(118f, 0.98f, 1.00f, 0f) {              // Jernih & profesional
+            listOf(
+                BiQuadFilter.highPass(85f, 0.707f, sampleRate),
+                BiQuadFilter.peaking(350f, -2.0f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(3400f, 2.5f, 1.2f, sampleRate)
+            )
+        }
+
+        // ---------------- PEREMPUAN ----------------
+        "fv1", "female" -> Persona(245f, 1.21f, 1.10f, 0.025f) { // Gadis muda natural
+            listOf(
+                BiQuadFilter.highPass(150f, 0.707f, sampleRate),
+                BiQuadFilter.peaking(380f, -1.5f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(3000f, 2.0f, 1.0f, sampleRate),
+                BiQuadFilter.highShelf(7000f, 1.0f, sampleRate)
+            )
+        }
+        "fv2", "imut", "cute" -> Persona(275f, 1.27f, 1.18f, 0.045f) { // Imut & lembut
+            listOf(
+                BiQuadFilter.highPass(170f, 0.707f, sampleRate),
+                BiQuadFilter.peaking(420f, -2.0f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(3300f, 2.0f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(6500f, -2.0f, 2.0f, sampleRate),
+                BiQuadFilter.highShelf(8000f, 2.0f, sampleRate)
+            )
+        }
+        "fv3" -> Persona(295f, 1.30f, 1.25f, 0.025f) {           // Imut & ceria
+            listOf(
+                BiQuadFilter.highPass(180f, 0.707f, sampleRate),
+                BiQuadFilter.peaking(500f, -2.0f, 1.0f, sampleRate),
+                BiQuadFilter.peaking(3600f, 2.5f, 1.2f, sampleRate),
+                BiQuadFilter.peaking(6500f, -2.5f, 2.0f, sampleRate),
+                BiQuadFilter.highShelf(8000f, 1.5f, sampleRate)
+            )
+        }
+        "fv4" -> Persona(220f, 1.17f, 1.05f, 0.035f) {           // Perempuan muda kalem
+            listOf(
+                BiQuadFilter.highPass(130f, 0.707f, sampleRate),
+                BiQuadFilter.peaking(300f, 1.0f, 0.9f, sampleRate),
+                BiQuadFilter.peaking(2500f, 1.5f, 1.2f, sampleRate),
+                BiQuadFilter.peaking(5500f, -2.0f, 1.5f, sampleRate)
+            )
+        }
+
+        else -> null // Netral: suara asli
+    }
+
+    private fun resetStream() {
+        inBuf.fill(0f); lowBuf.fill(0f); gateBuf.fill(0f)
+        accBuf.fill(0f); weightBuf.fill(0f)
+        written = 0L
+        markCount = 0L
+        markRead = 0L
+        synthPos = 0.0
+        recentCount = 0
+        level = 0f; gateOpen = false; gateHold = 0; gateGain = 0f
+        inPower = 0f; outPower = 0f; loudness = 1f; breathEnv = 0f
+        inputHighPass.reset(); pitchLowPass.reset(); breathHighPass.reset()
+    }
+
+    // ================= 1. Input + noise gate =================
+    private fun pushInput(source: ShortArray, offset: Int, n: Int) {
+        for (i in 0 until n) {
+            val x = inputHighPass.processSample(source[offset + i] / 32768f)
+            val index = (written and mask.toLong()).toInt()
+            inBuf[index] = x
+            lowBuf[index] = pitchLowPass.processSample(x)
+
+            val a = abs(x)
+            level += (a - level) * if (a > level) levelAttack else levelRelease
+
+            // Lantai noise mengikuti kondisi ruangan
+            noiseFloor += if (level < noiseFloor) (level - noiseFloor) * 0.0005f
+                          else noiseFloor * 0.000004f
+            noiseFloor = noiseFloor.coerceIn(0.0008f, 0.012f)
+
+            val openAt = max(0.005f, noiseFloor * 3f)
+            if (level > openAt) {
+                gateOpen = true
+                gateHold = sampleRate / 5
+            } else if (level < openAt * 0.6f) {
+                if (gateHold > 0) gateHold-- else gateOpen = false
+            }
+            val target = if (gateOpen) 1f else 0.03f
+            gateGain += (target - gateGain) * if (target > gateGain) gateAttack else gateRelease
+            gateBuf[index] = gateGain
+            written++
+        }
+    }
+
+    // ================= 2. Analisis nada =================
+    private fun analyze(p: Persona) {
+        while (true) {
+            val hasPrevious = markCount > 0
+            val last = ((markCount - 1) and (markSize - 1).toLong()).toInt()
+            val prev = if (hasPrevious) markPos[last] else 0L
+            if (prev + maxPeriod + lookAhead > written) break
+
+            val wasVoiced = hasPrevious && markVoiced[last]
+            val probe = prev + if (wasVoiced) markPeriod[last] else unvoicedHop
+
+            var period = detectPeriod(probe)
+            val voiced = period > 0
+            val pos: Long
+            if (voiced) {
+                period = smoothPeriod(period)
+                pos = if (wasVoiced) alignMark(prev, period) else findPeak(prev + unvoicedHop / 2, period)
+            } else {
+                recentCount = 0
+                period = unvoicedHop
+                pos = prev + unvoicedHop
+            }
+
+            var pitch = 1f
+            if (voiced) {
+                val logF0 = ln(sampleRate.toFloat() / period)
+                voicedCount = min(voicedCount + 1, 100000)
+                val weight = max(1f / voicedCount, 0.002f)
+                logSpeakerF0 += (logF0 - logSpeakerF0) * weight
+                speakerPitchHz = exp(logSpeakerF0)
+
+                val outF0 = exp(ln(p.targetF0) + p.intonation * (logF0 - logSpeakerF0))
+                pitch = (outF0 / exp(logF0)).coerceIn(0.5f, 2.5f)
+            }
+
+            // Perkiraan formant pembicara: 120 Hz -> 1.0, 220 Hz -> 1.17
+            val t = (logSpeakerF0 - ln(120f)) / (ln(220f) - ln(120f))
+            val speakerFormant = 1f + 0.17f * t.coerceIn(-0.2f, 1.2f)
+            var formant = (p.formant / speakerFormant).coerceIn(0.78f, 1.35f)
+            // Huruf seperti s, f, sy digeser lebih sedikit agar tidak menusuk
+            if (!voiced) formant = 1f + (formant - 1f) * 0.5f
+
+            val slot = (markCount and (markSize - 1).toLong()).toInt()
+            markPos[slot] = pos
+            markPeriod[slot] = period
+            markVoiced[slot] = voiced
+            markPitch[slot] = pitch
+            markFormant[slot] = formant
+            markCount++
+        }
+    }
+
+    /** Algoritma YIN. Mengembalikan panjang periode (sampel), 0 jika tidak bersuara. */
+    private fun detectPeriod(center: Long): Int {
+        val start = center - (yinFrame.size * decim) / 2
+        var energy = 0f
+        for (i in yinFrame.indices) {
+            val v = read(lowBuf, start + i * decim)
+            yinFrame[i] = v
+            energy += v * v
+        }
+        if (sqrt(energy / yinFrame.size) < max(0.004f, noiseFloor * 1.5f)) return 0
+
+        var sum = 0f
+        yinDiff[0] = 1f
+        for (lag in 1..yinMaxLag) {
+            var d = 0f
+            for (i in 0 until yinWindow) {
+                val delta = yinFrame[i] - yinFrame[i + lag]
+                d += delta * delta
+            }
+            sum += d
+            yinDiff[lag] = if (sum > 0f) d * lag / sum else 1f
+        }
+
+        var best = -1
+        var lag = yinMinLag
+        while (lag < yinMaxLag) {
+            if (yinDiff[lag] < 0.15f) {
+                while (lag + 1 < yinMaxLag && yinDiff[lag + 1] < yinDiff[lag]) lag++
+                best = lag
+                break
+            }
+            lag++
+        }
+        if (best < 0) {
+            var lowest = 0.35f
+            for (k in yinMinLag until yinMaxLag) {
+                if (yinDiff[k] < lowest) { lowest = yinDiff[k]; best = k }
+            }
+        }
+        if (best < 0) return 0
+
+        // Interpolasi parabola agar nada lebih presisi
+        val a = yinDiff[best - 1]
+        val b = yinDiff[best]
+        val c = yinDiff[best + 1]
+        val denom = a - 2f * b + c
+        val shift = if (abs(denom) > 1e-9f) (0.5f * (a - c) / denom).coerceIn(-1f, 1f) else 0f
+        return ((best + shift) * decim).roundToInt().coerceIn(minPeriod, maxPeriod)
+    }
+
+    /** Median 3 nilai: membuang salah deteksi (loncat oktaf). */
+    private fun smoothPeriod(period: Int): Int {
+        recentPeriods[recentCount % 3] = period
+        recentCount++
+        if (recentCount < 3) return period
+        val (a, b, c) = recentPeriods
+        return max(min(a, b), min(max(a, b), c))
+    }
+
+    /** Cari titik berikutnya yang bentuk gelombangnya paling mirip periode sebelumnya. */
+    private fun alignMark(prev: Long, period: Int): Long {
+        val half = period / 2
+        val range = period / 5
+        var bestPos = prev + period
+        var bestScore = -Float.MAX_VALUE
+        for (delta in -range..range) {
+            val candidate = prev + period + delta
+            var cross = 0f
+            var energy = 1e-9f
+            var k = -half
+            while (k < half) {
+                val y = read(lowBuf, candidate + k)
+                cross += read(lowBuf, prev + k) * y
+                energy += y * y
+                k += 3
+            }
+            val score = cross / sqrt(energy)
+            if (score > bestScore) { bestScore = score; bestPos = candidate }
+        }
+        return min(bestPos, prev + maxPeriod)
+    }
+
+    private fun findPeak(from: Long, period: Int): Long {
+        var bestPos = from
+        var peak = -Float.MAX_VALUE
+        for (k in 0 until min(period, maxPeriod - unvoicedHop)) {
+            val v = read(lowBuf, from + k)
+            if (v > peak) { peak = v; bestPos = from + k }
+        }
+        return bestPos
+    }
+
+    // ================= 3. Sintesis PSOLA =================
+    private fun synthesize(until: Long) {
+        while (synthPos < until && markCount > 0) {
+            while (markRead + 1 < markCount) {
+                val current = markPos[(markRead and (markSize - 1).toLong()).toInt()]
+                val next = markPos[((markRead + 1) and (markSize - 1).toLong()).toInt()]
+                if (abs(next - synthPos) <= abs(current - synthPos)) markRead++ else break
+            }
+            val m = (markRead and (markSize - 1).toLong()).toInt()
+            val period = markPeriod[m]
+            val formant = markFormant[m]
+            val hop: Float
+            val half: Float
+            if (markVoiced[m]) {
+                // Jitter sangat kecil supaya tidak terdengar seperti robot
+                val jitter = 1f + (jitterRandom.nextFloat() - 0.5f) * 0.008f
+                hop = period / markPitch[m] * jitter
+                half = max(period / formant, hop * 0.75f)
+                    .coerceAtMost(min(period * 1.5f, maxHalf.toFloat()))
+            } else {
+                hop = unvoicedHop.toFloat()
+                half = unvoicedHop.toFloat()
+            }
+            addGrain(markPos[m], synthPos, half, formant)
+            synthPos += hop
+        }
+    }
+
+    private fun addGrain(source: Long, target: Double, half: Float, formant: Float) {
+        val first = max(0L, ceil(target - half).toLong())
+        val last = floor(target + half).toLong()
+        for (k in first..last) {
+            val rel = (k - target).toFloat()
+            val window = 0.5f + 0.5f * cos(PI.toFloat() * rel / half)
+
+            // Resampling di dalam grain = menggeser formant tanpa mengubah nada
+            val offset = rel * formant
+            val whole = floor(offset).toInt()
+            val frac = offset - whole
+            val i = source + whole
+            val y0 = read(inBuf, i - 1)
+            val y1 = read(inBuf, i)
+            val y2 = read(inBuf, i + 1)
+            val y3 = read(inBuf, i + 2)
+            val c1 = 0.5f * (y2 - y0)
+            val c2 = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
+            val c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2)
+            val sample = ((c3 * frac + c2) * frac + c1) * frac + y1
+
+            val index = (k and mask.toLong()).toInt()
+            accBuf[index] += sample * window
+            weightBuf[index] += window
+        }
+    }
+
+    // ================= 4. EQ, volume, limiter =================
+    private fun render(p: Persona, output: ShortArray, offset: Int, n: Int, outStart: Long) {
+        for (i in 0 until n) {
+            val position = outStart + i
+            var y = 0f
+            var dry = 0f
+            var gate = 0f
+            if (position >= 0) {
+                val index = (position and mask.toLong()).toInt()
+                y = accBuf[index] / max(weightBuf[index], 0.6f)
+                accBuf[index] = 0f
+                weightBuf[index] = 0f
+                dry = inBuf[index]
+                gate = read(gateBuf, position + gateLookAhead)
+            }
+
+            // Samakan volume hasil dengan volume asli
+            if (gate > 0.5f) {
+                inPower += (dry * dry - inPower) * powerCoef
+                outPower += (y * y - outPower) * powerCoef
+                val wanted = sqrt((inPower + 1e-7f) / (outPower + 1e-7f)).coerceIn(0.7f, 1.8f)
+                loudness += (wanted - loudness) * powerCoef
+            }
+            y *= loudness
+
+            if (p.breath > 0f) {
+                breathEnv += (abs(y) - breathEnv) * levelRelease
+                val noise = breathHighPass.processSample(breathRandom.nextFloat() * 2f - 1f)
+                y += noise * breathEnv * p.breath * 4f
+            }
+
+            for (filter in filters) y = filter.processSample(y)
+            y *= gate
+
+            // Soft limiter: tidak pecah saat suara keras
+            val a = abs(y)
+            if (a > 0.8f) y = sign(y) * (0.8f + 0.19f * tanh((a - 0.8f) / 0.19f))
+
+            output[offset + i] = (y.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+        }
+    }
+
+    private fun read(buffer: FloatArray, position: Long): Float =
+        if (position < 0 || position >= written) 0f else buffer[(position and mask.toLong()).toInt()]
+
+    private fun coef(seconds: Float): Float = 1f - exp(-1f / (seconds * sampleRate))
 
     // --- BiQuad Filter ---
     class BiQuadFilter(
@@ -309,18 +519,20 @@ class VoiceProcessor {
         private var y1 = 0f
         private var y2 = 0f
 
-        fun process(input: FloatArray): FloatArray {
-            val output = FloatArray(input.size)
-            for (i in input.indices) {
-                val x = input[i]
-                val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-                x2 = x1
-                x1 = x
-                y2 = y1
-                y1 = y
-                output[i] = y
-            }
-            return output
+        fun processSample(x: Float): Float {
+            var y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            if (abs(y) < 1e-20f) y = 0f // cegah denormal (boros CPU)
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            return y
+        }
+
+        fun process(input: FloatArray): FloatArray = FloatArray(input.size) { processSample(input[it]) }
+
+        fun reset() {
+            x1 = 0f; x2 = 0f; y1 = 0f; y2 = 0f
         }
 
         companion object {
@@ -355,7 +567,7 @@ class VoiceProcessor {
             }
 
             fun lowPass(freq: Float, q: Float, sampleRate: Int): BiQuadFilter {
-                val w0 = 2f * PI.toFloat() * freq / sampleRate
+                val w0 = 2f * PI.toFloat() * min(freq, sampleRate * 0.45f) / sampleRate
                 val alpha = sin(w0) / (2f * q)
                 val cosw = cos(w0)
                 val a0 = 1f + alpha
@@ -384,7 +596,7 @@ class VoiceProcessor {
 
             fun peaking(freq: Float, dbGain: Float, q: Float, sampleRate: Int): BiQuadFilter {
                 val a = 10f.pow(dbGain / 40f)
-                val w0 = 2f * PI.toFloat() * freq / sampleRate
+                val w0 = 2f * PI.toFloat() * min(freq, sampleRate * 0.45f) / sampleRate
                 val alpha = sin(w0) / (2f * q)
                 val cosw = cos(w0)
                 val a0 = 1f + alpha / a
