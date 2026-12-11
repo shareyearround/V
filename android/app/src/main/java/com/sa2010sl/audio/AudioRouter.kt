@@ -3,249 +3,289 @@ package com.sa2010sl.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.*
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlin.math.*
 
 /**
- * Routes audio from microphone, processes it, and plays it loudly through the speaker.
- * This relies on "Acoustic Coupling" - the phone's mic picks up the speaker output.
+ * Routes audio from microphone, processes it through VoiceProcessor,
+ * and outputs to headset or speaker with low latency and volume protection.
  */
 class AudioRouter(private val context: Context) {
-    
+
     private val sampleRate = 44100
     private val channelConfigIn = AudioFormat.CHANNEL_IN_MONO
     private val channelConfigOut = AudioFormat.CHANNEL_OUT_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-    
+
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private val voiceProcessor = VoiceProcessor()
-    
+
+    @Volatile
     private var isRunning = false
-    private var processingJob: Job? = null
-    
-    // Adaptive Buffer Sizing
-    // We want a buffer that is large enough to prevent underruns but small enough for low latency.
-    private val minRunBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfigIn, audioFormat)
-    private val trackBufferSize = AudioTrack.getMinBufferSize(sampleRate, channelConfigOut, audioFormat)
-    
-    // Staging buffer size (larger to prevent underruns)
-    private val bufferSize = max(minRunBufferSize, max(trackBufferSize, 4096))
-    
-    // Noise Gate State
-    private var gateOpen = false
-    private var gateTimer = 0
-    private val HOLD_TIME_FRAMES = 25 // ~250ms at 10ms chunks (increased for short words)
-    
-    // Reverb State (Simple Feedback Delay Network)
-    // 4 delay lines for a basic reverb
-    private val delayLines = Array(4) { FloatArray(2000) } // Max ~50ms
+
+    @Volatile
+    private var isTestMode = false
+
+    private var routerScope: CoroutineScope? = null
+    private var previousMusicVolume: Int = -1
+
+    // Buffer sizes aligned with VoiceProcessor's 1024-sample window for low latency
+    private val minRecordBufferSize =
+        AudioRecord.getMinBufferSize(sampleRate, channelConfigIn, audioFormat)
+    private val minTrackBufferSize =
+        AudioTrack.getMinBufferSize(sampleRate, channelConfigOut, audioFormat)
+    private val recordBufferSize = max(minRecordBufferSize, 2048)
+    private val trackBufferSize = max(minTrackBufferSize, 2048)
+
+    // Subtle Reverb State (4-line Feedback Delay Network)
+    private val delayLines = Array(4) { FloatArray(2000) }
     private val delayIndices = IntArray(4)
-    private val delayLens = intArrayOf(1103, 1373, 1597, 1993) // Primes
-    private val feedback = 0.4f
-    
+    private val delayLens = intArrayOf(1103, 1373, 1597, 1993)
+    private val feedback = 0.35f
+
     @SuppressLint("MissingPermission")
     fun start(persona: String = "neutral") {
-        if (isRunning) return
-        
+        if (isRunning) {
+            setPersona(persona)
+            return
+        }
+
         try {
             voiceProcessor.setPersona(persona)
-            
-            // 1. Setup AudioRecord (Microphone)
-            // Use UNPROCESSED to get raw audio if possible, avoiding system AGC/NS which might fight our effects
-            // recursive simple backoff if UNPROCESSED is not supported could be added, but MIC is standard fallback
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.MIC, 
-                sampleRate,
-                channelConfigIn,
-                audioFormat,
-                bufferSize
-            )
-            
-            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                Log.e("AudioRouter", "AudioRecord init failed")
+            resetReverbState()
+
+            // 1. Initialize AudioRecord (prefer VOICE_RECOGNITION to avoid harsh OS AGC, fallback to MIC)
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
+
+            if (audioRecord == null || audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e("AudioRouter", "AudioRecord initialization failed")
+                stop()
                 return
             }
-            
-            // 2. Setup AudioTrack (Speaker)
+
+            // 2. Initialize AudioTrack
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
-                
+
             val audioFormatObj = AudioFormat.Builder()
                 .setSampleRate(sampleRate)
                 .setEncoding(audioFormat)
                 .setChannelMask(channelConfigOut)
                 .build()
-            
-            // Adaptive buffer sizing for AudioTrack
-            // AudioManager.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER) would be better
-            // but requires Context to be passed around more cleanly. 
-            // We use a safe default of max(min, 2048).
-            val outBuffSize = max(trackBufferSize, 2048)
-            
+
             audioTrack = AudioTrack(
                 audioAttributes,
                 audioFormatObj,
-                outBuffSize,
+                trackBufferSize,
                 AudioTrack.MODE_STREAM,
                 AudioManager.AUDIO_SESSION_ID_GENERATE
             )
-            
+
             if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
-                Log.e("AudioRouter", "AudioTrack init failed")
-                audioRecord?.release()
+                Log.e("AudioRouter", "AudioTrack initialization failed")
+                stop()
                 return
             }
-            
-            // 3. Maximize Volume
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol * 0.95).toInt(), 0)
-            
-            // Start
+
+            // 3. Adjust output volume safely based on headset vs speaker
+            applySafeOutputVolume()
+
+            // 4. Start recording & playback
             audioRecord?.startRecording()
             audioTrack?.play()
-            
+
             isRunning = true
-            
-            // Start Loop
-            processingJob = CoroutineScope(Dispatchers.Default).launch {
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            routerScope = scope
+            scope.launch {
                 processAudioLoop()
             }
-            
-            Log.d("AudioRouter", "Speaker Relay started with persona: $persona")
-            
+
+            Log.d("AudioRouter", "Started with persona: $persona (headset=${isHeadsetConnected()})")
+
         } catch (e: Exception) {
-            Log.e("AudioRouter", "Error starting: ${e.message}")
+            Log.e("AudioRouter", "Error starting AudioRouter: ${e.message}")
             e.printStackTrace()
             stop()
         }
     }
-    
+
     fun stop() {
         isRunning = false
-        processingJob?.cancel()
-        
+        isTestMode = false
+
+        routerScope?.cancel()
+        routerScope = null
+
         try {
             audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
             audioRecord?.release()
-        } catch (e: Exception) { e.printStackTrace() }
+        } catch (_: Exception) {
+        }
         audioRecord = null
-        
+
         try {
             audioTrack?.stop()
+        } catch (_: Exception) {
+        }
+        try {
             audioTrack?.release()
-        } catch (e: Exception) { e.printStackTrace() }
+        } catch (_: Exception) {
+        }
         audioTrack = null
-        
+
+        restoreOutputVolume()
         Log.d("AudioRouter", "Stopped")
     }
-    
+
     fun setPersona(persona: String) {
         voiceProcessor.setPersona(persona)
     }
-    
-    private suspend fun processAudioLoop() {
-        // Increased chunk size to 4096 (allowed 500ms latency) for smoother transitions
-        val chunkSize = 4096 
-        val buffer = ShortArray(chunkSize)
-        val audioRecord = this.audioRecord ?: return
-        val audioTrack = this.audioTrack ?: return
-        
-        val noiseGateThreshold = 0.002f // Lowered to catch "yea", "ok"
-        // Gain (Software Amp)
-        val gain = 1.2f // Conservative gain to ensure zero cracking
-        
-        // Reverb wet/dry
-        val revMix = 0.15f
-        
-        while (isRunning) {
+
+    fun setTestMode(enabled: Boolean) {
+        isTestMode = enabled
+        if (isRunning) {
+            applySafeOutputVolume()
+        }
+    }
+
+    fun isHeadsetConnected(): Boolean {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            for (device in devices) {
+                when (device.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> return true
+                }
+            }
+            return false
+        } else {
+            @Suppress("DEPRECATION")
+            return audioManager.isWiredHeadsetOn || audioManager.isBluetoothA2dpOn
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(source: Int): AudioRecord? {
+        return try {
+            val record = AudioRecord(
+                source,
+                sampleRate,
+                channelConfigIn,
+                audioFormat,
+                recordBufferSize
+            )
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                record
+            } else {
+                record.release()
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun applySafeOutputVolume() {
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (previousMusicVolume < 0) {
+                previousMusicVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            }
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val targetRatio = if (isHeadsetConnected() || isTestMode) 0.65f else 0.80f
+            val targetVol = max(1, (maxVol * targetRatio).toInt())
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+        } catch (e: Exception) {
+            Log.w("AudioRouter", "Could not adjust volume: ${e.message}")
+        }
+    }
+
+    private fun restoreOutputVolume() {
+        if (previousMusicVolume >= 0) {
             try {
-                if (!isRunning) break
-                val read = audioRecord.read(buffer, 0, chunkSize) 
-                
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previousMusicVolume, 0)
+            } catch (_: Exception) {
+            }
+            previousMusicVolume = -1
+        }
+    }
+
+    private fun resetReverbState() {
+        for (j in 0 until 4) {
+            delayLines[j].fill(0f)
+            delayIndices[j] = 0
+        }
+    }
+
+    private suspend fun processAudioLoop() {
+        val chunkSize = 1024
+        val buffer = ShortArray(chunkSize)
+
+        while (currentCoroutineContext().isActive && isRunning) {
+            val recorder = audioRecord ?: break
+            val track = audioTrack ?: break
+
+            try {
+                val read = recorder.read(buffer, 0, chunkSize)
                 if (read > 0) {
-                    // Convert to float for analysis to check RMS
-                    var rms = 0.0f
-                    // We only check a subset to save CPU? No, check all for accuracy.
-                    // Or simple peak check? RMS is better.
-                    // Optimization: Check every 4th sample
-                    for (i in 0 until read step 4) {
-                        val s = buffer[i] / 32768f
-                        rms += s * s
-                    }
-                    rms = sqrt(rms / (read / 4))
-                    
-                    // Noise Gate with Hysteresis
-                    if (rms > noiseGateThreshold) {
-                        gateOpen = true
-                        gateTimer = HOLD_TIME_FRAMES
-                    } else {
-                        if (gateTimer > 0) {
-                            gateTimer--
-                        } else {
-                            gateOpen = false
+                    val inputChunk = if (read == chunkSize) buffer else buffer.copyOf(read)
+                    val processed = voiceProcessor.processAudio(inputChunk)
+
+                    // Check if VoiceProcessor's noise gate returned pure silence
+                    var hasSignal = false
+                    for (s in processed) {
+                        if (s != 0.toShort()) {
+                            hasSignal = true
+                            break
                         }
                     }
-                    
-                    if (gateOpen) {
-                        // Copy purely for processing safety
-                        val inputBuffer = buffer.copyOf(read)
-                        
-                        // Apply DSP (VoiceProcessor)
-                        val processed = voiceProcessor.processAudio(inputBuffer)
-                        
-                        // Apply Effects & Gain & Reverb
-                        // We do this in-place or new buffer? Processed is new buffer.
-                        // Let's reuse 'processed' for output to save allocation if possible, 
-                        // but VoiceProcessor creates new.
-                        
-                        // To avoid allocating 'outBuffer' every loop, we could have a member buffer
-                        // But size varies. Let's just alloc for now, GC handles short lived objects well.
+
+                    if (!hasSignal) {
+                        track.write(processed, 0, processed.size)
+                    } else {
                         val outBuffer = ShortArray(processed.size)
-                        
+                        val revMix = if (isTestMode || isHeadsetConnected()) 0.08f else 0.14f
+                        val gain = if (isHeadsetConnected()) 1.1f else 1.25f
+
                         for (i in processed.indices) {
                             val samp = processed[i] / 32768f
-                            
-                            // Reverb (Simple FDN)
+
                             var wet = 0.0f
-                            // Unroll loop for slight speedup?
                             for (j in 0 until 4) {
                                 val idx = delayIndices[j]
                                 val dOut = delayLines[j][idx]
                                 wet += dOut
-                                // Update delay line
-                                val dIn = samp + dOut * feedback
-                                delayLines[j][idx] = dIn
+                                delayLines[j][idx] = samp + dOut * feedback
                                 delayIndices[j] = (idx + 1) % delayLens[j]
                             }
-                            wet *= 0.25f // Average
-                            
-                            // Mix
-                            val mixed = samp * (1 - revMix) + wet * revMix
-                            
-                            // Gain 
+                            wet *= 0.25f
+
+                            val mixed = samp * (1f - revMix) + wet * revMix
                             val amplified = mixed * gain
-                            
-                            // Hard Clip / Saturation
-                            outBuffer[i] = (amplified.coerceIn(-1.0f, 1.0f) * 32767).toInt().toShort()
+                            outBuffer[i] =
+                                (amplified.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
                         }
-                        
-                        audioTrack.write(outBuffer, 0, outBuffer.size)
-                    } else {
-                        // Silence
-                        // Write zeros to keep timing? 
-                        // If we don't write, the AudioTrack buffer empties and might underrun when we resume.
-                        // Better to write silence.
-                        val silence = ShortArray(read) // Zeroed by default
-                        audioTrack.write(silence, 0, read)
+
+                        track.write(outBuffer, 0, outBuffer.size)
                     }
                 }
-                // Yield to allow other coroutines to run (UI updates etc)
-                yield() 
+                yield()
             } catch (e: Exception) {
                 Log.e("AudioRouter", "Loop error: ${e.message}")
                 if (!isRunning) break
