@@ -3,11 +3,12 @@ package com.sa2010sl.audio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.*
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlin.math.*
-import android.media.audiofx.NoiseSuppressor
 
 /**
  * Routes audio from microphone, processes it through VoiceProcessor,
@@ -22,7 +23,9 @@ class AudioRouter(private val context: Context) {
 
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
-    private val voiceProcessor = VoiceProcessor()
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var automaticGainControl: AutomaticGainControl? = null
+    private val voiceProcessor = VoiceProcessor(sampleRate)
 
     @Volatile
     private var isRunning = false
@@ -40,12 +43,6 @@ class AudioRouter(private val context: Context) {
     private val recordBufferSize = max(minRecordBufferSize, 2048)
     private val trackBufferSize = max(minTrackBufferSize, 2048)
 
-    // Very light room ambience (low feedback so reverb never drowns out speech)
-    private val delayLines = Array(4) { FloatArray(2000) }
-    private val delayIndices = IntArray(4)
-    private val delayLens = intArrayOf(1103, 1373, 1597, 1993)
-    private val feedback = 0.15f
-
     @SuppressLint("MissingPermission")
     fun start(persona: String = "neutral") {
         if (isRunning) {
@@ -55,10 +52,12 @@ class AudioRouter(private val context: Context) {
 
         try {
             voiceProcessor.setPersona(persona)
-            resetReverbState()
 
-            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-    ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
+            // Prefer VOICE_RECOGNITION so OS Echo Canceler doesn't eat speaker output,
+            // while still attaching NoiseSuppressor for background noise.
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                ?: createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
 
             if (audioRecord == null || audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e("AudioRouter", "AudioRecord initialization failed")
@@ -121,6 +120,18 @@ class AudioRouter(private val context: Context) {
         routerScope = null
 
         try {
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        noiseSuppressor = null
+
+        try {
+            automaticGainControl?.release()
+        } catch (_: Exception) {
+        }
+        automaticGainControl = null
+
+        try {
             audioRecord?.stop()
         } catch (_: Exception) {
         }
@@ -150,7 +161,6 @@ class AudioRouter(private val context: Context) {
 
     fun setTestMode(enabled: Boolean) {
         isTestMode = enabled
-        resetReverbState()
         if (isRunning) {
             applySafeOutputVolume()
         }
@@ -176,29 +186,36 @@ class AudioRouter(private val context: Context) {
         }
     }
 
-@SuppressLint("MissingPermission")
-private fun createAudioRecord(source: Int): AudioRecord? {
-    return try {
-        val record = AudioRecord(
-            source,
-            sampleRate,
-            channelConfigIn,
-            audioFormat,
-            recordBufferSize
-        )
-        if (record.state == AudioRecord.STATE_INITIALIZED) {
-            if (NoiseSuppressor.isAvailable()) {
-                NoiseSuppressor.create(record.audioSessionId)?.enabled = true
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(source: Int): AudioRecord? {
+        return try {
+            val record = AudioRecord(
+                source,
+                sampleRate,
+                channelConfigIn,
+                audioFormat,
+                recordBufferSize
+            )
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    automaticGainControl = AutomaticGainControl.create(record.audioSessionId)?.apply {
+                        enabled = false
+                    }
+                }
+                record
+            } else {
+                record.release()
+                null
             }
-            record
-        } else {
-            record.release()
+        } catch (_: Exception) {
             null
         }
-    } catch (_: Exception) {
-        null
     }
-}
 
     private fun applySafeOutputVolume() {
         try {
@@ -207,7 +224,7 @@ private fun createAudioRecord(source: Int): AudioRecord? {
                 previousMusicVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             }
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val targetRatio = if (isHeadsetConnected() || isTestMode) 0.65f else 0.80f
+            val targetRatio = if (isHeadsetConnected() || isTestMode) 0.65f else 0.78f
             val targetVol = max(1, (maxVol * targetRatio).toInt())
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
         } catch (e: Exception) {
@@ -223,13 +240,6 @@ private fun createAudioRecord(source: Int): AudioRecord? {
             } catch (_: Exception) {
             }
             previousMusicVolume = -1
-        }
-    }
-
-    private fun resetReverbState() {
-        for (j in 0 until 4) {
-            delayLines[j].fill(0f)
-            delayIndices[j] = 0
         }
     }
 
@@ -259,31 +269,12 @@ private fun createAudioRecord(source: Int): AudioRecord? {
                         track.write(processed, 0, processed.size)
                     } else {
                         val outBuffer = ShortArray(processed.size)
-                        val pureDry = isTestMode || isHeadsetConnected()
-                        val revMix = if (pureDry) 0.0f else 0.04f
-                        val gain = if (pureDry) 1.25f else 1.35f
+                        val gain = if (isHeadsetConnected() || isTestMode) 1.25f else 1.35f
 
                         for (i in processed.indices) {
-                            val samp = processed[i] / 32768f
-
-                            val mixed = if (revMix > 0f) {
-                                var wet = 0.0f
-                                for (j in 0 until 4) {
-                                    val idx = delayIndices[j]
-                                    val dOut = delayLines[j][idx]
-                                    wet += dOut
-                                    delayLines[j][idx] = samp + dOut * feedback
-                                    delayIndices[j] = (idx + 1) % delayLens[j]
-                                }
-                                wet *= 0.25f
-                                samp * (1f - revMix) + wet * revMix
-                            } else {
-                                samp
-                            }
-
-                            val amplified = mixed * gain
+                            val samp = (processed[i] / 32768f) * gain
                             outBuffer[i] =
-                                (amplified.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
+                                (samp.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
                         }
 
                         track.write(outBuffer, 0, outBuffer.size)
