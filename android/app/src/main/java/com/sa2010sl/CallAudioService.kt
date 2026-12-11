@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.sa2010sl.audio.AudioRouter
@@ -19,6 +20,9 @@ class CallAudioService : Service() {
     private lateinit var audioRouter: AudioRouter
     private var currentPersona = "Neutral"
     private var isTestMode = false
+
+    @Volatile
+    private var isActive = false
 
     companion object {
         const val CHANNEL_ID = "CallAudioServiceChannel"
@@ -36,8 +40,9 @@ class CallAudioService : Service() {
     override fun onCreate() {
         super.onCreate()
         try {
-            audioRouter = AudioRouter(this)
             createNotificationChannel()
+            audioRouter = AudioRouter(this)
+            audioRouter.onOutputChanged = { updateNotification() }
             Log.d("CallAudioService", "Service created")
         } catch (e: Exception) {
             Log.e("CallAudioService", "Error in onCreate: ${e.message}")
@@ -47,39 +52,49 @@ class CallAudioService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             when (intent?.action) {
-                ACTION_START -> {
-                    currentPersona = intent.getStringExtra(EXTRA_PERSONA) ?: "Neutral"
-                    isTestMode = false
-                    if (startForegroundCompat()) {
-                        if (::audioRouter.isInitialized) {
-                            audioRouter.start(currentPersona)
-                        }
-                        updateNotification()
-                    }
-                }
-                ACTION_STOP -> {
-                    stopForegroundService()
-                }
+                ACTION_START -> handleStart(intent)
+                ACTION_STOP -> stopForegroundService()
                 ACTION_SET_PERSONA -> {
                     currentPersona = intent.getStringExtra(EXTRA_PERSONA) ?: "Neutral"
-                    if (::audioRouter.isInitialized) {
+                    if (isActive) {
                         audioRouter.setPersona(currentPersona)
+                        updateNotification()
+                    } else {
+                        stopSelf()
                     }
-                    updateNotification()
                 }
                 ACTION_SET_TEST_MODE -> {
-                    isTestMode = intent.getBooleanExtra(EXTRA_TEST_MODE, false)
-                    if (::audioRouter.isInitialized) {
+                    if (isActive) {
+                        isTestMode = intent.getBooleanExtra(EXTRA_TEST_MODE, false)
                         audioRouter.setTestMode(isTestMode)
+                        updateNotification()
+                    } else {
+                        stopSelf()
                     }
-                    updateNotification()
                 }
+                else -> stopSelf()
             }
         } catch (e: Exception) {
-            Log.e("CallAudioService", "Error in onStartCommand: ${e.message}")
+            Log.e("CallAudioService", "Error in onStartCommand: ${e.message}", e)
         }
 
-        return START_STICKY
+        // Jangan dihidupkan ulang otomatis tanpa perintah pengguna
+        return START_NOT_STICKY
+    }
+
+    private fun handleStart(intent: Intent) {
+        currentPersona = intent.getStringExtra(EXTRA_PERSONA) ?: "Neutral"
+        isTestMode = false
+        if (!startForegroundCompat()) return
+
+        if (!::audioRouter.isInitialized || !audioRouter.start(currentPersona)) {
+            Toast.makeText(this, "Mikrofon tidak bisa dibuka", Toast.LENGTH_LONG).show()
+            stopForegroundService()
+            return
+        }
+        audioRouter.setTestMode(false)
+        isActive = true
+        updateNotification()
     }
 
     private fun startForegroundCompat(): Boolean {
@@ -105,6 +120,7 @@ class CallAudioService : Service() {
     }
 
     private fun stopForegroundService() {
+        isActive = false
         isTestMode = false
         if (::audioRouter.isInitialized) {
             audioRouter.stop()
@@ -115,6 +131,7 @@ class CallAudioService : Service() {
     }
 
     private fun updateNotification() {
+        if (!isActive) return
         try {
             val manager = getSystemService(NotificationManager::class.java)
             manager?.notify(NOTIFICATION_ID, createNotification())
@@ -173,8 +190,10 @@ class CallAudioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isActive = false
         isTestMode = false
         if (::audioRouter.isInitialized) {
+            audioRouter.onOutputChanged = null
             audioRouter.stop()
         }
         super.onDestroy()

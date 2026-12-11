@@ -20,10 +20,12 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.sa2010sl.audio.VoiceProcessor
-import kotlinx.coroutines.*
 import java.io.File
 import java.io.RandomAccessFile
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.sign
+import kotlin.math.tanh
 
 class NoteAudioService : Service() {
 
@@ -33,15 +35,20 @@ class NoteAudioService : Service() {
 
     private var audioRecord: AudioRecord? = null
     private var mediaPlayer: MediaPlayer? = null
-    private val voiceProcessor = VoiceProcessor()
 
     @Volatile
     private var isRecording = false
 
-    private var recordScope: CoroutineScope? = null
+    private var recordThread: Thread? = null
     private var currentPersona = "Neutral"
 
     companion object {
+        // Disimpan antar-rekaman agar kalibrasi nada tidak mengulang dari nol
+        private val voiceProcessor = VoiceProcessor()
+
+        /** Dipanggil (di main thread) saat pemutaran selesai. */
+        var onPlaybackFinished: (() -> Unit)? = null
+
         const val CHANNEL_ID = "NoteAudioServiceChannel"
         const val NOTIFICATION_ID = 2
 
@@ -78,6 +85,7 @@ class NoteAudioService : Service() {
             }
             ACTION_STOP_PLAY -> {
                 stopPlayback()
+                if (!isRecording) stopSelf()
             }
             ACTION_SET_PERSONA -> {
                 currentPersona = intent.getStringExtra(EXTRA_PERSONA) ?: "Neutral"
@@ -96,30 +104,28 @@ class NoteAudioService : Service() {
 
         try {
             voiceProcessor.setPersona(currentPersona)
+            voiceProcessor.reset()
 
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-            val bufferSize = max(minBuf, 2048)
+            val bufferSize = max(minBuf * 2, 8192) // cadangan agar sampel tidak hilang
 
-            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufferSize)
+            val record = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufferSize)
                 ?: createAudioRecord(MediaRecorder.AudioSource.MIC, bufferSize)
 
-            if (audioRecord == null || audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+            if (record == null) {
                 Log.e("NoteAudioService", "AudioRecord init failed")
                 stopRecordingNote()
                 return
             }
+            audioRecord = record
 
             val outputFile = getLatestVoiceNoteFile(this)
             if (outputFile.exists()) outputFile.delete()
 
-            audioRecord?.startRecording()
+            record.startRecording()
             isRecording = true
-
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            recordScope = scope
-            scope.launch {
-                recordAndProcessToWav(outputFile)
-            }
+            recordThread = Thread({ recordAndProcessToWav(record, outputFile) }, "VoiceNote")
+                .also { it.start() }
 
             Log.d("NoteAudioService", "Recording voice note with persona: $currentPersona")
         } catch (e: Exception) {
@@ -129,67 +135,66 @@ class NoteAudioService : Service() {
     }
 
     private fun stopRecordingNote() {
-        isRecording = false
-
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
-
+        finishRecording()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         Log.d("NoteAudioService", "Voice note recording stopped")
     }
 
-    private suspend fun recordAndProcessToWav(outputFile: File) {
+    /** Menunggu file WAV selesai ditulis, baru melepas mikrofon. */
+    private fun finishRecording() {
+        isRecording = false
+        val thread = recordThread
+        recordThread = null
+        runCatching { thread?.join(1000) }
+        // Jika read() masih tertahan, hentikan mikrofon lalu tunggu lagi
+        runCatching { audioRecord?.stop() }
+        if (thread?.isAlive == true) runCatching { thread.join(500) }
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+    }
+
+    private fun recordAndProcessToWav(record: AudioRecord, outputFile: File) {
         val chunkSize = 1024
         val readBuffer = ShortArray(chunkSize)
-        val byteBuffer = ByteArray(chunkSize * 2)
         var totalPcmBytes = 0L
 
-        var raf: RandomAccessFile? = null
         try {
-            raf = RandomAccessFile(outputFile, "rw")
-            // Reserve 44 bytes for the WAV header
-            raf.write(ByteArray(44))
-
-            while (currentCoroutineContext().isActive && isRecording) {
-                val recorder = audioRecord ?: break
-                val read = recorder.read(readBuffer, 0, chunkSize)
-                if (read > 0) {
-                    val inputChunk = if (read == chunkSize) readBuffer else readBuffer.copyOf(read)
-                    val processed = voiceProcessor.processAudio(inputChunk)
-
-                    // Clean gain boost (1.45x) without heavy reverb so vocal character is crystal clear
-                    var byteIndex = 0
-                    for (i in processed.indices) {
-                        val boosted = (processed[i] * 1.45f).toInt().coerceIn(-32768, 32767)
-                        byteBuffer[byteIndex++] = (boosted and 0xFF).toByte()
-                        byteBuffer[byteIndex++] = ((boosted shr 8) and 0xFF).toByte()
+            RandomAccessFile(outputFile, "rw").use { raf ->
+                // Reserve 44 bytes for the WAV header
+                raf.write(ByteArray(44))
+                try {
+                    while (isRecording) {
+                        val read = record.read(readBuffer, 0, chunkSize)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        val input = if (read == chunkSize) readBuffer else readBuffer.copyOf(read)
+                        totalPcmBytes += writePcm(raf, voiceProcessor.processAudio(input))
                     }
-
-                    raf.write(byteBuffer, 0, byteIndex)
-                    totalPcmBytes += byteIndex
+                    // Sisa ~50 ms yang masih tertahan di prosesor: ujung kata terakhir
+                    totalPcmBytes += writePcm(raf, voiceProcessor.flush())
+                } finally {
+                    writeWavHeader(raf, totalPcmBytes)
                 }
-                yield()
             }
         } catch (e: Exception) {
             Log.e("NoteAudioService", "Error writing WAV: ${e.message}")
-        } finally {
-            try {
-                if (raf != null) {
-                    writeWavHeader(raf, totalPcmBytes)
-                    raf.close()
-                }
-            } catch (e: Exception) {
-                Log.e("NoteAudioService", "Error finalizing WAV header: ${e.message}")
-            }
         }
+    }
+
+    /** Penguatan 1.45x dengan soft limiter, supaya bagian keras tidak pecah. */
+    private fun writePcm(raf: RandomAccessFile, samples: ShortArray): Int {
+        val bytes = ByteArray(samples.size * 2)
+        for (i in samples.indices) {
+            var y = samples[i] / 32768f * 1.45f
+            val a = abs(y)
+            if (a > 0.8f) y = sign(y) * (0.8f + 0.19f * tanh((a - 0.8f) / 0.19f))
+            val value = (y * 32767f).toInt()
+            bytes[i * 2] = (value and 0xFF).toByte()
+            bytes[i * 2 + 1] = ((value shr 8) and 0xFF).toByte()
+        }
+        raf.write(bytes)
+        return bytes.size
     }
 
     private fun writeWavHeader(raf: RandomAccessFile, totalAudioLen: Long) {
@@ -267,6 +272,7 @@ class NoteAudioService : Service() {
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
                     stopPlayback()
+                    onPlaybackFinished?.invoke()
                     stopSelf()
                 }
                 prepare()
@@ -357,8 +363,7 @@ class NoteAudioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        isRecording = false
-        recordScope?.cancel()
+        finishRecording()
         stopPlayback()
         super.onDestroy()
     }
