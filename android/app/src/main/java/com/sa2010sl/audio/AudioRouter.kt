@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlin.math.*
+import android.media.audiofx.NoiseSuppressor
 
 /**
  * Routes audio from microphone, processes it through VoiceProcessor,
@@ -56,8 +57,8 @@ class AudioRouter(private val context: Context) {
             voiceProcessor.setPersona(persona)
             resetReverbState()
 
-            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+    ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
 
             if (audioRecord == null || audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e("AudioRouter", "AudioRecord initialization failed")
@@ -175,26 +176,29 @@ class AudioRouter(private val context: Context) {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun createAudioRecord(source: Int): AudioRecord? {
-        return try {
-            val record = AudioRecord(
-                source,
-                sampleRate,
-                channelConfigIn,
-                audioFormat,
-                recordBufferSize
-            )
-            if (record.state == AudioRecord.STATE_INITIALIZED) {
-                record
-            } else {
-                record.release()
-                null
+@SuppressLint("MissingPermission")
+private fun createAudioRecord(source: Int): AudioRecord? {
+    return try {
+        val record = AudioRecord(
+            source,
+            sampleRate,
+            channelConfigIn,
+            audioFormat,
+            recordBufferSize
+        )
+        if (record.state == AudioRecord.STATE_INITIALIZED) {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(record.audioSessionId)?.enabled = true
             }
-        } catch (_: Exception) {
+            record
+        } else {
+            record.release()
             null
         }
+    } catch (_: Exception) {
+        null
     }
+}
 
     private fun applySafeOutputVolume() {
         try {
