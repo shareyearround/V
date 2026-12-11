@@ -3,8 +3,8 @@ package com.sa2010sl.audio
 import kotlin.math.*
 
 /**
- * Real-time voice processor using SOLA (Synchronized Overlap-Add)
- * with continuous sample carryover to prevent audio crackling.
+ * Real-time voice processor using adaptive-window SOLA (Synchronized Overlap-Add)
+ * with continuous sample carryover to prevent audio crackling and metallic ringing.
  */
 class VoiceProcessor {
 
@@ -21,9 +21,9 @@ class VoiceProcessor {
     // Filter Chain
     private val filters = ArrayList<BiQuadFilter>()
 
-    // SOLA State (1024 samples = ~23ms window for lower latency & smoother alignment)
-    private val windowSize = 1024
-    private val overlap = 256
+    // Adaptive SOLA State (1024 for deep male voices, 512 for upward female pitch shifts)
+    private var windowSize = 1024
+    private var overlap = 256
     private var outputTail = FloatArray(windowSize + overlap * 2)
 
     // Carryover buffer so chunk boundaries never leave empty audio gaps
@@ -43,12 +43,10 @@ class VoiceProcessor {
 
     fun setPersona(persona: String) {
         filters.clear()
-        outputTail = FloatArray(windowSize + overlap * 2)
-        pendingInput = FloatArray(0)
         lfoDepth = 0.001f
 
         when (persona.lowercase()) {
-            // --- MALE VARIATIONS ---
+            // --- MALE VARIATIONS (Preserved) ---
             "mv1", "male" -> { // Natural Baritone
                 pitchRatio = 0.90f
                 filters.add(BiQuadFilter.lowShelf(180f, -2.0f, sampleRate))
@@ -74,31 +72,34 @@ class VoiceProcessor {
                 filters.add(BiQuadFilter.highShelf(6000f, -3.0f, sampleRate))
             }
 
-            // --- FEMALE VARIATIONS ---
+            // --- FEMALE VARIATIONS (Tuned to remove ringing & add warmth) ---
             "fv1", "female" -> { // Natural Mature Female
-                pitchRatio = 1.15f
-                filters.add(BiQuadFilter.highPass(120f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(750f, 1.8f, 1.2f, sampleRate))
-                filters.add(BiQuadFilter.peaking(1600f, -2.0f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.highShelf(4500f, 2.0f, sampleRate))
-            }
-            "fv2" -> { // Soft / Breathy
                 pitchRatio = 1.12f
+                filters.add(BiQuadFilter.highPass(130f, 0.7f, sampleRate))
+                filters.add(BiQuadFilter.peaking(650f, 2.2f, 1.1f, sampleRate))
+                filters.add(BiQuadFilter.peaking(2400f, 1.5f, 1.2f, sampleRate))
+                filters.add(BiQuadFilter.peaking(4200f, -3.5f, 1.2f, sampleRate))
+            }
+            "fv2" -> { // Soft / Sweet
+                pitchRatio = 1.10f
                 filters.add(BiQuadFilter.highPass(140f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(400f, -2.0f, 1.0f, sampleRate))
-                filters.add(BiQuadFilter.highShelf(3500f, 3.0f, sampleRate))
+                filters.add(BiQuadFilter.peaking(550f, 1.8f, 1.0f, sampleRate))
+                filters.add(BiQuadFilter.peaking(3800f, -3.0f, 1.2f, sampleRate))
+                filters.add(BiQuadFilter.highShelf(5000f, 1.0f, sampleRate))
             }
             "fv3" -> { // Bright / Energetic
-                pitchRatio = 1.24f
-                filters.add(BiQuadFilter.highPass(170f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(850f, 2.0f, 1.2f, sampleRate))
-                filters.add(BiQuadFilter.peaking(1300f, -2.5f, 1.0f, sampleRate))
+                pitchRatio = 1.17f
+                filters.add(BiQuadFilter.highPass(160f, 0.7f, sampleRate))
+                filters.add(BiQuadFilter.peaking(750f, 2.5f, 1.1f, sampleRate))
+                filters.add(BiQuadFilter.peaking(1400f, -2.0f, 1.0f, sampleRate))
+                filters.add(BiQuadFilter.peaking(4500f, -3.5f, 1.2f, sampleRate))
             }
-            "fv4" -> { // Smooth Radio Voice
-                pitchRatio = 1.19f
-                filters.add(BiQuadFilter.highPass(110f, 0.7f, sampleRate))
-                filters.add(BiQuadFilter.peaking(2200f, 2.0f, 1.4f, sampleRate))
-                filters.add(BiQuadFilter.peaking(4200f, -2.0f, 1.0f, sampleRate))
+            "fv4" -> { // Smooth Radio Female
+                pitchRatio = 1.14f
+                filters.add(BiQuadFilter.highPass(120f, 0.7f, sampleRate))
+                filters.add(BiQuadFilter.peaking(320f, 1.5f, 0.9f, sampleRate))
+                filters.add(BiQuadFilter.peaking(2100f, 2.0f, 1.3f, sampleRate))
+                filters.add(BiQuadFilter.peaking(4000f, -3.5f, 1.2f, sampleRate))
             }
 
             else -> { // Neutral
@@ -107,8 +108,19 @@ class VoiceProcessor {
             }
         }
 
-        // Gentle high-frequency hiss reduction
-        filters.add(BiQuadFilter.lowPass(6500f, 0.7f, sampleRate))
+        // Adapt SOLA window size so upward pitch shifts never starve for samples
+        if (pitchRatio > 1.0f) {
+            windowSize = 512
+            overlap = 128
+        } else {
+            windowSize = 1024
+            overlap = 256
+        }
+        outputTail = FloatArray(windowSize + overlap * 2)
+        pendingInput = FloatArray(0)
+
+        // Clean high-frequency hiss & feedback reduction
+        filters.add(BiQuadFilter.lowPass(5800f, 0.7f, sampleRate))
     }
 
     fun processAudio(inputShorts: ShortArray): ShortArray {
@@ -266,8 +278,9 @@ class VoiceProcessor {
             }
         }
 
+        // Makeup gain (0.78f) so processed voice is loud and clear instead of quiet
         for (i in 0 until targetSize) {
-            output[i] = tempOut[i] * 0.5f
+            output[i] = tempOut[i] * 0.78f
         }
 
         return output

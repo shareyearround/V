@@ -10,7 +10,7 @@ import kotlin.math.*
 
 /**
  * Routes audio from microphone, processes it through VoiceProcessor,
- * and outputs to headset or speaker with low latency and volume protection.
+ * and outputs to headset or speaker with low latency and clean dry vocal focus.
  */
 class AudioRouter(private val context: Context) {
 
@@ -32,7 +32,6 @@ class AudioRouter(private val context: Context) {
     private var routerScope: CoroutineScope? = null
     private var previousMusicVolume: Int = -1
 
-    // Buffer sizes aligned with VoiceProcessor's 1024-sample window for low latency
     private val minRecordBufferSize =
         AudioRecord.getMinBufferSize(sampleRate, channelConfigIn, audioFormat)
     private val minTrackBufferSize =
@@ -40,11 +39,11 @@ class AudioRouter(private val context: Context) {
     private val recordBufferSize = max(minRecordBufferSize, 2048)
     private val trackBufferSize = max(minTrackBufferSize, 2048)
 
-    // Subtle Reverb State (4-line Feedback Delay Network)
+    // Very light room ambience (low feedback so reverb never drowns out speech)
     private val delayLines = Array(4) { FloatArray(2000) }
     private val delayIndices = IntArray(4)
     private val delayLens = intArrayOf(1103, 1373, 1597, 1993)
-    private val feedback = 0.35f
+    private val feedback = 0.15f
 
     @SuppressLint("MissingPermission")
     fun start(persona: String = "neutral") {
@@ -57,7 +56,6 @@ class AudioRouter(private val context: Context) {
             voiceProcessor.setPersona(persona)
             resetReverbState()
 
-            // 1. Initialize AudioRecord (prefer VOICE_RECOGNITION to avoid harsh OS AGC, fallback to MIC)
             audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
                 ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
 
@@ -67,7 +65,6 @@ class AudioRouter(private val context: Context) {
                 return
             }
 
-            // 2. Initialize AudioTrack
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -93,10 +90,8 @@ class AudioRouter(private val context: Context) {
                 return
             }
 
-            // 3. Adjust output volume safely based on headset vs speaker
             applySafeOutputVolume()
 
-            // 4. Start recording & playback
             audioRecord?.startRecording()
             audioTrack?.play()
 
@@ -154,6 +149,7 @@ class AudioRouter(private val context: Context) {
 
     fun setTestMode(enabled: Boolean) {
         isTestMode = enabled
+        resetReverbState()
         if (isRunning) {
             applySafeOutputVolume()
         }
@@ -247,7 +243,6 @@ class AudioRouter(private val context: Context) {
                     val inputChunk = if (read == chunkSize) buffer else buffer.copyOf(read)
                     val processed = voiceProcessor.processAudio(inputChunk)
 
-                    // Check if VoiceProcessor's noise gate returned pure silence
                     var hasSignal = false
                     for (s in processed) {
                         if (s != 0.toShort()) {
@@ -260,23 +255,28 @@ class AudioRouter(private val context: Context) {
                         track.write(processed, 0, processed.size)
                     } else {
                         val outBuffer = ShortArray(processed.size)
-                        val revMix = if (isTestMode || isHeadsetConnected()) 0.08f else 0.14f
-                        val gain = if (isHeadsetConnected()) 1.1f else 1.25f
+                        val pureDry = isTestMode || isHeadsetConnected()
+                        val revMix = if (pureDry) 0.0f else 0.04f
+                        val gain = if (pureDry) 1.25f else 1.35f
 
                         for (i in processed.indices) {
                             val samp = processed[i] / 32768f
 
-                            var wet = 0.0f
-                            for (j in 0 until 4) {
-                                val idx = delayIndices[j]
-                                val dOut = delayLines[j][idx]
-                                wet += dOut
-                                delayLines[j][idx] = samp + dOut * feedback
-                                delayIndices[j] = (idx + 1) % delayLens[j]
+                            val mixed = if (revMix > 0f) {
+                                var wet = 0.0f
+                                for (j in 0 until 4) {
+                                    val idx = delayIndices[j]
+                                    val dOut = delayLines[j][idx]
+                                    wet += dOut
+                                    delayLines[j][idx] = samp + dOut * feedback
+                                    delayIndices[j] = (idx + 1) % delayLens[j]
+                                }
+                                wet *= 0.25f
+                                samp * (1f - revMix) + wet * revMix
+                            } else {
+                                samp
                             }
-                            wet *= 0.25f
 
-                            val mixed = samp * (1f - revMix) + wet * revMix
                             val amplified = mixed * gain
                             outBuffer[i] =
                                 (amplified.coerceIn(-1.0f, 1.0f) * 32767f).toInt().toShort()
